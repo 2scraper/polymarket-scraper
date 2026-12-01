@@ -17,6 +17,22 @@ from a row count, it leads the section in a blockquote.
 - CI only: the canary now runs weekly (Mondays 06:20 UTC) and on a manual dispatch, with its optional secret `POLYMARKET_PROXY` passed on every run; the daily schedule is removed.
 - Docs: the README's note on pyppeteer's bundled Chromium now says the canary ran daily during 2026-10-09 to 10-15 and runs weekly since 2026-10-16, instead of calling it the daily canary.
 
+### Fixed
+
+- **A browser that closes mid-run no longer crashes the Playwright engine
+  or throws away its rows.** Playwright raises `TargetClosedError` once the
+  browser is gone (a Scraping Browser session that closed, a local Chromium
+  that died), usually before the crash and disconnect watchers have been
+  read, and it escaped the run from whichever page call came next:
+  reproduced on 2026-11-30 by killing a local Chromium 1.5 s into page 1,
+  exit 1. On a later page the same traceback threw away every row already
+  read. The page is now recorded like any other dead browser, with
+  `stop_reason: browser_failed`. A page that is only navigating is still
+  retried as before.
+
+  > **Behaviour change:** such a run exits **6** (partial, the rows gathered
+  > before it written) or **5** (no row yet) instead of **1**.
+
 ## [0.3.0] — 2026-10-16
 
 > **Behaviour changes (2026-10-14 audit):**

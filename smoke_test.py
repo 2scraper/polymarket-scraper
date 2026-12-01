@@ -3198,6 +3198,153 @@ def _stub_args(out):
                      min_score=0.3, chromium_path=None)
 
 
+def test_a_closed_browser_keeps_the_rows(skips):
+    group("A browser that closes mid-run keeps the rows gathered before it")
+    ok = True
+    try:
+        import playwright_scraper as eng
+    except ImportError as e:
+        skips.append(f"playwright_scraper ({e})")
+        return ok
+    import types
+
+    # What Playwright raises once the browser is gone, by class name and text
+    # (measured 2026-11-27 by killing a local Chromium mid-run: it came out
+    # of the challenge check's wait on the page after the kill). It used to
+    # escape the run: exit 1, every row already read thrown away.
+    TargetClosedError = type("TargetClosedError", (eng.PWError,), {})
+    listing = fixture("listing")
+
+    class _Page:
+        url = URLS["listing"]
+
+        def __init__(self):
+            self.navigations = 0
+
+        def goto(self, url, **kw):
+            self.navigations += 1
+            self.url = url
+            return types.SimpleNamespace(status=200)
+
+        def on(self, *a, **kw):
+            pass
+
+        def wait_for_timeout(self, ms):
+            pass
+
+        def evaluate(self, *a, **kw):
+            return 0
+
+        def query_selector_all(self, *a, **kw):
+            return []
+
+        def screenshot(self, **kw):
+            pass
+
+    class _Session:
+        remote = False
+        pool = None
+        browser_failure = None
+
+        def __init__(self, *a, **kw):
+            self.page = _Page()
+
+        def open(self):
+            return self
+
+        def relaunch(self):
+            pass
+
+        def close(self):
+            pass
+
+    class _NoPlaywright:
+        def __enter__(self):
+            return None
+
+        def __exit__(self, *exc):
+            return False
+
+    def run(dies_on_navigation, tmp):
+        def captcha_check(page, args, budget):
+            if page.navigations >= dies_on_navigation:
+                raise TargetClosedError("Page.wait_for_timeout: Target page, "
+                                        "context or browser has been closed")
+            return False
+
+        saved = {k: getattr(eng, k) for k in (
+            "_BrowserSession", "sync_playwright", "handle_captcha_if_present",
+            "_content_when_settled")}
+        real_sleep = eng.time.sleep
+        try:
+            eng._BrowserSession = _Session
+            eng.sync_playwright = _NoPlaywright
+            eng.handle_captcha_if_present = captcha_check
+            eng._content_when_settled = lambda page, *a, **k: listing
+            eng.time.sleep = lambda s: None
+            argv = sys.argv
+            sys.argv = ["playwright_scraper.py", "--url", URLS["listing"],
+                        "--mode", "events", "--pages", "3", "--delay", "0",
+                        "--retries", "2", "--retry-delay", "0",
+                        "--format", "json", "--out", os.path.join(tmp, "o")]
+            try:
+                args = eng.parse_args()
+            finally:
+                sys.argv = argv
+            with contextlib.redirect_stdout(io.StringIO()):
+                try:
+                    return eng.scrape(args)
+                except Exception as e:  # noqa: BLE001 — what main did
+                    return "uncaught %s" % type(e).__name__
+        finally:
+            eng.time.sleep = real_sleep
+            for k, v in saved.items():
+                setattr(eng, k, v)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        rc = run(1, tmp)
+        ok &= check(f"closed on page 1: exit 5, not a crash or a block (got "
+                    f"{rc!r})", rc == EXIT_FETCH_FAILED)
+        ok &= check("closed on page 1: nothing written",
+                    not os.path.exists(os.path.join(tmp, "o.json")))
+
+    with tempfile.TemporaryDirectory() as tmp:
+        rc = run(2, tmp)
+        ok &= check(f"closed on page 2: exit 6, the run is partial (got "
+                    f"{rc!r})", rc == 6)
+        rows = []
+        if os.path.exists(os.path.join(tmp, "o.json")):
+            rows = json.load(open(os.path.join(tmp, "o.json"),
+                                  encoding="utf-8"))
+        ok &= check(f"closed on page 2: page 1's rows are written "
+                    f"({len(rows)} row(s))",
+                    bool(rows) and all(r.get("page") == 1 for r in rows))
+        meta = {}
+        if os.path.exists(os.path.join(tmp, "o.meta.json")):
+            meta = json.load(open(os.path.join(tmp, "o.meta.json"),
+                                  encoding="utf-8"))
+        ok &= check("closed on page 2: the sidecar says partial, names page "
+                    "2 and the browser", meta.get("status") == "partial"
+                    and meta.get("pages_failed") == [2]
+                    and meta.get("stop_reason") == "browser_failed")
+
+    gone = getattr(eng, "_browser_gone", None)
+    ok &= check("playwright_scraper classifies a closed browser",
+                gone is not None)
+    if gone is not None:
+        from playwright._impl._errors import TargetClosedError as Real
+        ok &= check("the real TargetClosedError reads as a closed browser",
+                    gone(Real()))
+        for text in ("Page.content: Unable to retrieve content because the "
+                     "page is navigating and changing the content.",
+                     "Execution context was destroyed, most likely because "
+                     "of a navigation.",
+                     "Page.goto: net::ERR_CONNECTION_CLOSED"):
+            ok &= check(f"a busy page is not a closed browser: {text[:40]!r}",
+                        not gone(eng.PWError(text)))
+    return ok
+
+
 def test_one_solve_allowance_per_page(skips):
     group("One paid solve per page, across both call sites and every retry")
     ok = True
@@ -3684,6 +3831,7 @@ def main() -> int:
     ok &= test_scraper_api_payload_and_status()
     ok &= test_one_solve_allowance_per_page(skips)
     ok &= test_a_dead_browser_is_not_a_block(skips)
+    ok &= test_a_closed_browser_keeps_the_rows(skips)
     ok &= test_pyppeteer_runs_on_the_browser_it_is_given(skips)
     ok &= test_parser_failure_is_reported_by_every_engine()
     ok &= test_csv_formula_cells_are_neutralised()

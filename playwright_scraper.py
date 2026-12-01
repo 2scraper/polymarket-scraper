@@ -601,6 +601,24 @@ def _mask_credentials(text: str) -> str:
     return _CREDENTIALS_IN_URL_RE.sub(r"\1***:***@", text or "")
 
 
+# What Playwright raises once the browser itself is gone: a remote Scraping
+# Browser that closed the session, or a local Chromium that died. Measured
+# 2026-11-27 by killing a local Chromium mid-run: `TargetClosedError`,
+# "Target page, context or browser has been closed", out of whichever page
+# call came next (wait_for_timeout, content, goto, evaluate) — usually
+# before the crash/disconnect watchers had been read. Over CDP
+# page.is_closed() and browser.is_connected() still reported a live browser,
+# so the exception is the only sign. A page that is merely navigating raises
+# something else and stays a quiet retry.
+_BROWSER_GONE_RE = re.compile(r"Target page, context or browser has been closed")
+
+
+def _browser_gone(exc) -> bool:
+    """True when `exc` means the browser is gone, not that a page is busy."""
+    return (type(exc).__name__ == "TargetClosedError"
+            or bool(_BROWSER_GONE_RE.search(str(exc))))
+
+
 def _content_when_settled(page, attempts: int = 4, pause_ms: int = 700):
     """page.content() that tolerates a page mid-navigation.
 
@@ -926,6 +944,33 @@ def _fetch_pages_concurrently(args, pool, specs, concurrency: int):
 
 
 def _fetch_one_page(session, args, pool, page_num: int, url: Optional[str]) -> PageOutcome:
+    """`_read_one_page`, with a browser that closed under it turned into a
+    failed page.
+
+    The driver's TargetClosedError used to escape the run as a traceback:
+    exit 1, and the rows of every page already read were thrown away. It is
+    the same failure the crash/disconnect watchers record, reached through
+    the exception instead of the event, so it is recorded the same way — a
+    `browser_failure`, which the run reports as a fetch failure (exit 5, or
+    exit 6 with the rows gathered so far written), never a block.
+    """
+    try:
+        return _read_one_page(session, args, pool, page_num, url)
+    except PWError as e:
+        if not _browser_gone(e):
+            raise
+        detail = _mask_credentials(str(e)).splitlines()[0][:200] if str(e) else ""
+        logger.error("Page %d: the browser closed under the fetch (%s: %s). "
+                     "Nothing more can be read through it, so this is a "
+                     "fetch failure, not a block.", page_num,
+                     type(e).__name__, detail)
+        outcome = PageOutcome(page_num=page_num, url=url or args.url)
+        outcome.browser_failure = "the browser closed"
+        outcome.load_failed = True
+        return outcome
+
+
+def _read_one_page(session, args, pool, page_num: int, url: Optional[str]) -> PageOutcome:
     """Fetch (or turn to) one page and parse it.
 
     `url` is always an address here, for every page. Page 1 is the listing
@@ -984,6 +1029,8 @@ def _fetch_one_page(session, args, pool, page_num: int, url: Optional[str]) -> P
                     load_failed = False
                     break
                 except (PWTimeout, PWError) as e:
+                    if _browser_gone(e):
+                        raise  # see _fetch_one_page
                     # A dead or misconfigured proxy raises PWError
                     # (net::ERR_PROXY_CONNECTION_FAILED), not PWTimeout —
                     # catching only the latter lets it escape as a traceback,
